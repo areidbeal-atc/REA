@@ -25,6 +25,8 @@
 
 - Accept either `0x` or `0X` for the `base_address` of firmware MMIO and vector-table inspection.
 
+- Recover modules from the async chunks that webpack 5.113.0 and later emit. `analyze-javascript-application` used to find no modules in them and still report complete coverage.
+
 - Accept literal filenames and other positional arguments after `--` in registered CLI commands. [#25985](https://github.com/morluto/rea/issues/25985).
 
 - Leave out the `data` field when a full-output TOON token window fits and `--filter-output` finds no value. A matched `null` stays visible. [#26750](https://github.com/morluto/rea/pull/26750)
