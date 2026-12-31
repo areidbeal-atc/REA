@@ -1,3 +1,5 @@
+import { slashPrefixes } from "../../kernel/slashPrefixes.js";
+import { groupByNonNullKey } from "../appendToMapList.js";
 import type {
   DesktopApplicationCapture,
   DesktopStateChange,
@@ -94,7 +96,7 @@ export interface DesktopRoleFacts {
     readonly path: string;
     readonly physical: string;
   }[];
-  readonly titles: readonly string[];
+  readonly namedInTitle: (path: string) => boolean;
   readonly openedFiles: ReadonlySet<string>;
   readonly sqliteSidecars?: ReadonlySet<string>;
 }
@@ -149,18 +151,56 @@ export const roleFacts = (
       );
     }),
     selections,
-    titles: session.windows
-      .filter((window) => window.application)
-      .flatMap((window) => window.titles),
+    namedInTitle: titleMatcher(
+      host.home,
+      session.windows
+        .filter((window) => window.application)
+        .flatMap((window) => window.titles),
+      selections,
+    ),
     openedFiles: new Set(session.opened_files.map((file) => file.path)),
   };
 };
 
 const FILENAME_CHARACTER = /[\p{L}\p{M}\p{N}._~-]/u;
 
+const FILENAME_RUNS = new RegExp(`${FILENAME_CHARACTER.source}+`, "gu");
+const SIMPLE_FILENAME = new RegExp(`^${FILENAME_RUNS.source}$`, "u");
+const MIN_INDEXED_TITLES = 32;
+const MIN_INDEXED_PATHS = 32;
+const MAX_INDEXED_PARTS = 16_384;
+
+interface TitleIndex {
+  readonly parts: ReadonlyMap<string, string | null>;
+  readonly bareTitles: ReadonlyMap<string, string>;
+}
+
+const indexTitles = (titles: readonly string[]): TitleIndex | undefined => {
+  const parts = new Map<string, string | null>();
+  const bareTitles = new Map<string, string>();
+  for (const title of titles) {
+    for (const match of title.matchAll(FILENAME_RUNS)) {
+      const part = match[0];
+      if (
+        part.length >= 3 &&
+        title[match.index - 1] !== "/" &&
+        title[match.index + part.length] !== "/"
+      )
+        bareTitles.set(part, title);
+      const previous = parts.get(part);
+      parts.set(
+        part,
+        previous === undefined || previous === title ? title : null,
+      );
+      if (parts.size > MAX_INDEXED_PARTS) return undefined;
+    }
+  }
+  return { parts, bareTitles };
+};
+
 const NEVER_NAMED = [".cache", ".config/dconf"];
 
-const spelledIn = (title: string, spelling: string, bare = false): boolean => {
+const spelledIn = (title: string, spelling: string): boolean => {
   for (
     let at = title.indexOf(spelling);
     at >= 0;
@@ -173,28 +213,89 @@ const spelledIn = (title: string, spelling: string, bare = false): boolean => {
       (before === undefined || !FILENAME_CHARACTER.test(before)) &&
       (after === undefined || !FILENAME_CHARACTER.test(after)) &&
       after !== "/" &&
-      !(bare && before === "/")
+      (before !== "/" || spelling.startsWith("/"))
     )
       return true;
   }
   return false;
 };
 
-export const namedInTitles = (
+const singleCandidate = (
+  name: string,
+  path: string,
+  { parts, bareTitles }: TitleIndex,
+) => {
+  let spelling = name;
+  if (SIMPLE_FILENAME.test(name)) {
+    const title = parts.get(name);
+    if (title !== null) return title;
+    const bare = bareTitles.get(name);
+    if (bare !== undefined) return bare;
+    spelling = path;
+  }
+  for (const part of spelling.match(FILENAME_RUNS) ?? []) {
+    const title = parts.get(part);
+    if (title !== null) return title;
+  }
+  return null;
+};
+
+const namedInTitles = (
   path: string,
   home: string,
   titles: readonly string[],
+  index: TitleIndex | undefined,
 ): boolean => {
-  const name = path.split("/").at(-1) ?? "";
   const relative = relativeHomePath(path, home);
   if (relative !== null && isWithinAny(relative, NEVER_NAMED)) return false;
-  const bare = name.lastIndexOf(".") <= 0;
-  return titles.some(
-    (title) =>
-      (name.length >= 3 && spelledIn(title, name, bare)) ||
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  const only =
+    index === undefined ? null : singleCandidate(name, relative ?? path, index);
+  if (only === undefined) return false;
+  const matches = (title: string) =>
+    title.includes(name) &&
+    ((name.length >= 3 && spelledIn(title, name)) ||
       (relative !== null && spelledIn(title, `~/${relative}`)) ||
-      spelledIn(title, path),
+      spelledIn(title, path));
+  return only === null ? titles.some(matches) : matches(only);
+};
+
+const selectedSpelling = (
+  path: string,
+  { path: selected, physical }: DesktopRoleFacts["selections"][number],
+): string => {
+  const suffix = path.slice(physical.length);
+  return suffix.startsWith("/")
+    ? selected.replace(/\/+$/u, "") + suffix
+    : selected + suffix;
+};
+
+export const titleMatcher = (
+  home: string,
+  observedTitles: readonly string[],
+  selections: DesktopRoleFacts["selections"],
+) => {
+  if (observedTitles.length === 0) return () => false;
+  const titles = [...new Set(observedTitles)];
+  let lookups = 0;
+  let index: TitleIndex | undefined;
+  const aliases = groupByNonNullKey(selections, ({ path, physical }) =>
+    path === physical ? null : physical,
   );
+  return (path: string): boolean => {
+    lookups += 1;
+    if (lookups === MIN_INDEXED_PATHS && titles.length >= MIN_INDEXED_TITLES)
+      index = indexTitles(titles);
+    if (namedInTitles(path, home, titles, index)) return true;
+    if (aliases.size === 0) return false;
+    return [path, ...slashPrefixes(path)].some((prefix) =>
+      aliases
+        .get(prefix)
+        ?.some((selection) =>
+          namedInTitles(selectedSpelling(path, selection), home, titles, index),
+        ),
+    );
+  };
 };
 
 export const stateReasons = (
@@ -217,19 +318,7 @@ export const stateReasons = (
     facts.openedFiles.has(path)
   )
     reasons.push("opened_by_application");
-  if (
-    namedInTitles(path, facts.home, facts.titles) ||
-    facts.selections.some(
-      ({ path: selected, physical }) =>
-        isWithinAny(path, [physical]) &&
-        namedInTitles(
-          `${selected}${path.slice(physical.length)}`,
-          facts.home,
-          facts.titles,
-        ),
-    )
-  )
-    reasons.push("named_in_window_title");
+  if (facts.namedInTitle(path)) reasons.push("named_in_window_title");
   if (isWithinAny(path, facts.selectedRoots)) reasons.push("selected_path");
   if (dconfApplicationKeys) reasons.push("dconf_application_keys");
   if (relative !== null && isWithinAny(relative, SHARED_DESKTOP_PATHS))
@@ -249,10 +338,8 @@ export const selectedHomePath = (
   return (
     (selection === undefined
       ? null
-      : relativeHomePath(
-          `${selection.path}${path.slice(selection.physical.length)}`,
-          facts.home,
-        )) ?? relativeHomePath(path, facts.home)
+      : relativeHomePath(selectedSpelling(path, selection), facts.home)) ??
+    relativeHomePath(path, facts.home)
   );
 };
 
