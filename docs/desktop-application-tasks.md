@@ -107,6 +107,24 @@ operation `describe_desktop_application_task` and predicate type
   its exact count. For example, two identical expenses in a CSV file must
   both be present. When the ten-check limit leaves too little room for
   individual counts, the remaining lines share a presence check.
+  Clearing a text file gives `file_present` and a single `line_count` with
+  `contains: ""` and `equals: 0`, even when more than ten lines were removed.
+  Every line contains the empty string, so even a blank line fails this check.
+  When more than ten distinct lines disappear and the file gets shorter,
+  the draft also uses the empty string to count the remaining lines if
+  both views are complete. This catches a leftover line or an extra deletion.
+  If a new or growing file gains more than ten distinct lines, the draft
+  checks the total when both views are complete and a check slot remains.
+  This catches an import that removes placeholders and repeats a shipping
+  fee but skips the new orders, even if the file grew by just one line.
+  If the file grows or shrinks by more than ten lines, the draft also
+  checks the total when both views are complete and a check slot remains.
+  Unless the shorter view is empty, this rule requires at least one shared
+  line and matches every occurrence of shared lines from the shorter view
+  in order in the longer one. Repeated lines count across separate groups.
+  For example, an import that adds 250 identical readings and updates a
+  CSV footer must add 250 lines. Updating just the footer fails.
+  The total alone cannot detect a different reading substituted for one line.
   A new line holding an XML attribute
   REA recognizes as generated, such as a named epoch time or `ID_329023692`, gets a
   `line_count` of the lines `contains` its text up to that value, as
@@ -540,8 +558,9 @@ did; drop the ones that only follow from how the app saves its file. Read
 `values` for what changed and its pointers, and `refers_to` for what a number
 stands for, before writing the prompt and any check of your own. A LibreCAD
 capture that added four holes to a drawing rewrote it from DXF R12 to DXF 2007,
-so most of its lines changed; the draft suggests counts of `SECTION`, `ENDSEC`
-and `CIRCLE`, and only `CIRCLE` going from 5 to 9 is the user's change.
+so most of its lines changed. The draft suggests counts of `SECTION`, `ENDSEC`
+and `CIRCLE` and may also suggest a file total. Keep the `CIRCLE` count going
+from 5 to 9 to check the user's change.
 
 ## The task file
 
